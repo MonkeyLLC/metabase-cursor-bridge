@@ -1,14 +1,20 @@
 import express from "express";
 import cors from "cors";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
 import { config } from "./config.js";
 import { runAgentTurn } from "./agent/runner.js";
 import { createSseWriter } from "./sse/aisdk.js";
 
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const publicDir = path.resolve(__dirname, "../public");
+
 export function createBridgeApp() {
   const app = express();
   app.use(cors({ origin: true, credentials: true }));
   app.use(express.json({ limit: "4mb" }));
+  app.use(express.static(publicDir));
 
   app.get("/health", (_req, res) => {
     res.json({
