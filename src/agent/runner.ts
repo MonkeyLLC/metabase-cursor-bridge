@@ -126,27 +126,53 @@ async function runCursorAgent(req: AgentRequest, sse: SseWriter): Promise<void> 
   });
 
   const contextBlock = summarizeContext(req.context);
-  const userPrompt = contextBlock
-    ? `${req.message}\n\n<metabase_context>\n${contextBlock}\n</metabase_context>`
-    : req.message;
+  // This account may not allow custom systemPrompt — put instructions in the user turn.
+  const userPrompt = [
+    profileSystemPrompt(req.profileId),
+    "",
+    "User request:",
+    req.message,
+    contextBlock
+      ? `\n<metabase_context>\n${contextBlock}\n</metabase_context>`
+      : "",
+  ]
+    .filter(Boolean)
+    .join("\n");
 
-  const agent = await Agent.create({
-    apiKey: config.cursorApiKey,
-    model: { id: config.cursorModel },
-    systemPrompt: profileSystemPrompt(req.profileId),
-    // Keep MCP capability so customTools are offered; block host coding tools.
-    tools: ["mcp"],
-    disallowedTools: ["shell", "edit", "read", "grep", "glob", "ls", "task"],
-    local: {
-      cwd: config.workspaceDir,
-      // customTools shape matches SDKCustomTool; cast keeps our lighter local type.
-      customTools: customTools as never,
-    },
+  console.log("[agent] creating Cursor local agent", {
+    model: config.cursorModel,
+    profileId: req.profileId,
+    conversationId: req.conversationId,
   });
 
+  let agent;
+  try {
+    agent = await Agent.create({
+      apiKey: config.cursorApiKey,
+      model: { id: config.cursorModel },
+      // Keep MCP capability so customTools are offered; block host coding tools.
+      tools: ["mcp"],
+      disallowedTools: ["shell", "edit", "read", "grep", "glob", "ls", "task"],
+      local: {
+        cwd: config.workspaceDir,
+        // customTools shape matches SDKCustomTool; cast keeps our lighter local type.
+        customTools: customTools as never,
+      },
+    });
+  } catch (err) {
+    const text = err instanceof Error ? err.message : String(err);
+    console.error("[agent] Agent.create failed", text);
+    sse.error(`Cursor Agent.create failed: ${text}`);
+    sse.finish("error");
+    sse.done();
+    return;
+  }
+
+  console.log("[agent] send()", { agentId: agent.agentId });
   const run = await agent.send(userPrompt);
   if (req.signal) {
     const onAbort = () => {
+      console.warn("[agent] abort → run.cancel()");
       void run.cancel();
     };
     if (req.signal.aborted) onAbort();

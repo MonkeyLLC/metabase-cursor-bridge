@@ -46,7 +46,13 @@ export function createBridgeApp() {
 
     const sse = createSseWriter(res);
     const ac = new AbortController();
-    req.on("close", () => ac.abort());
+    // Only cancel when the client drops the response; request "close" fires after
+    // the body is consumed and would abort the Cursor run immediately.
+    res.on("close", () => {
+      if (!res.writableEnded) {
+        ac.abort();
+      }
+    });
 
     const profileId =
       typeof body.profile_id === "string" && body.profile_id
