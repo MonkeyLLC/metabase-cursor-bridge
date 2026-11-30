@@ -25,6 +25,19 @@ function loadDotEnv(filePath = resolve(process.cwd(), ".env")): void {
 
 loadDotEnv();
 
+function resolveCursorApiKey(): { key: string; source: string } {
+  // Use || (not ??) so empty AGENT_API_KEY in .env does not block CURSOR_API_KEY.
+  // Prefer CURSOR_API_KEY on self-hosted; fall back to AGENT_API_KEY (Cursor app hosting
+  // reserves CURSOR_* names).
+  const cursor = (process.env.CURSOR_API_KEY ?? "").trim();
+  const agent = (process.env.AGENT_API_KEY ?? "").trim();
+  if (cursor) return { key: cursor, source: "CURSOR_API_KEY" };
+  if (agent) return { key: agent, source: "AGENT_API_KEY" };
+  return { key: "", source: "none" };
+}
+
+const resolvedKey = resolveCursorApiKey();
+
 export const config = {
   port: Number(process.env.BRIDGE_PORT ?? 3100),
   proxyPort: Number(process.env.PROXY_PORT ?? 3001),
@@ -32,12 +45,13 @@ export const config = {
     /\/$/,
     "",
   ),
-  // Prefer AGENT_API_KEY for Cursor hosting (CURSOR_* env names are reserved there).
-  // Local .env may still use CURSOR_API_KEY.
-  cursorApiKey:
-    process.env.AGENT_API_KEY ?? process.env.CURSOR_API_KEY ?? "",
-  cursorModel:
-    process.env.AGENT_MODEL ?? process.env.CURSOR_MODEL ?? "composer-2.5",
+  cursorApiKey: resolvedKey.key,
+  cursorApiKeySource: resolvedKey.source,
+  cursorModel: (
+    process.env.AGENT_MODEL ||
+    process.env.CURSOR_MODEL ||
+    "composer-2.5"
+  ).trim(),
   /** When no API key, stream a deterministic mock agent (sample mode). */
   allowMock: process.env.BRIDGE_ALLOW_MOCK !== "0",
   workspaceDir:
@@ -47,4 +61,12 @@ export const config = {
 
 export function cursorEnabled(): boolean {
   return Boolean(config.cursorApiKey);
+}
+
+/** Safe fingerprint for logs (never the full secret). */
+export function cursorApiKeyFingerprint(): string {
+  const k = config.cursorApiKey;
+  if (!k) return "(none)";
+  if (k.length <= 12) return `${k.slice(0, 4)}…`;
+  return `${k.slice(0, 8)}…${k.slice(-4)}`;
 }

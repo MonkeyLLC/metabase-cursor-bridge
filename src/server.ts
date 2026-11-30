@@ -3,7 +3,7 @@ import cors from "cors";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
-import { config } from "./config.js";
+import { config, cursorApiKeyFingerprint } from "./config.js";
 import { runAgentTurn } from "./agent/runner.js";
 import { createSseWriter } from "./sse/aisdk.js";
 
@@ -108,7 +108,7 @@ export function startBridgeServer() {
   const app = createBridgeApp();
   return app.listen(config.port, "0.0.0.0", () => {
     console.log(
-      `[bridge] listening on http://127.0.0.1:${config.port} (metabase=${config.metabaseUrl}, cursor=${Boolean(config.cursorApiKey)})`,
+      `[bridge] listening on http://127.0.0.1:${config.port} (metabase=${config.metabaseUrl}, cursor=${Boolean(config.cursorApiKey)}, keySource=${config.cursorApiKeySource}, key=${cursorApiKeyFingerprint()})`,
     );
   });
 }
