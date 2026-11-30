@@ -98,6 +98,7 @@ function applySideEffects(
   toolName: string,
   output: unknown,
   sse: SseWriter,
+  toolCallId?: string,
 ): void {
   if (!output || typeof output !== "object") return;
   const obj = output as Record<string, unknown>;
@@ -111,6 +112,20 @@ function applySideEffects(
   if (toolName === "navigate_to" || obj.kind === "navigate_to") {
     if (typeof obj.path === "string" && obj.path) {
       sse.data("navigate_to", obj.path);
+    }
+  }
+  // Native Metabot streams create_chart as data-generated_entity; FE renders MetabotInlineChart.
+  if (toolName === "show_chart" || obj.kind === "generated_entity") {
+    const entity = obj.entity;
+    if (
+      entity &&
+      typeof entity === "object" &&
+      (entity as { type?: string }).type === "card"
+    ) {
+      sse.data("generated_entity", {
+        ...(entity as Record<string, unknown>),
+        ...(toolCallId ? { tool_call_id: toolCallId } : {}),
+      });
     }
   }
 }
@@ -210,7 +225,7 @@ async function runCursorAgent(req: AgentRequest, sse: SseWriter): Promise<void> 
         }
         if (event.status === "completed") {
           sse.toolOutput(id, event.result ?? {});
-          applySideEffects(event.name, event.result, sse);
+          applySideEffects(event.name, event.result, sse, id);
         } else if (event.status === "error") {
           sse.toolError(
             id,

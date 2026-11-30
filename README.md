@@ -12,6 +12,8 @@ Browser → :3001 proxy
 
 Bridge 用当前浏览器 Cookie / `X-Metabase-Session` 调用 Metabase REST（search、dataset SQL 等），并通过 SSE（AI SDK UIMessageChunk）写回侧边栏。
 
+内联图表：`show_chart` 工具会校验 SQL，并发送 `data-generated_entity`（与原生 Metabot `create_chart` 相同），前端在对话中直接渲染柱状图/折线等。
+
 ## 运行
 
 ```bash
@@ -20,12 +22,15 @@ export MB_URL=http://127.0.0.1:3000
 export CURSOR_API_KEY=...          # 可选；没有则走 mock 模式
 export BRIDGE_PORT=3100
 export PROXY_PORT=3001
+# 也可写入项目根目录 .env（启动时自动加载；进程环境变量优先）
 
 npm install
 npm run dev
 ```
 
 然后把对外访问指向 `:3001`（或更新 Cloudflare tunnel）。
+
+对话里要图表时直接说「做成柱状图」即可；agent 会调用 `show_chart`，无需再手动选可视化。
 
 ## 环境变量
 

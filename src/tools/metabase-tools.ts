@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import type { MetabaseClient } from "../metabase-client.js";
 
 type CustomTool = {
@@ -6,12 +7,37 @@ type CustomTool = {
   execute: (args: Record<string, unknown>) => Promise<unknown>;
 };
 
+const CHART_TYPES = [
+  "bar",
+  "line",
+  "area",
+  "pie",
+  "row",
+  "scalar",
+  "table",
+  "combo",
+  "waterfall",
+  "funnel",
+  "scatter",
+  "progress",
+  "smartscalar",
+] as const;
+
+type ChartType = (typeof CHART_TYPES)[number];
+
 function asString(v: unknown, fallback = ""): string {
   return typeof v === "string" ? v : fallback;
 }
 
 function asNumber(v: unknown): number | undefined {
   return typeof v === "number" && Number.isFinite(v) ? v : undefined;
+}
+
+function asChartType(v: unknown): ChartType {
+  const raw = asString(v, "bar").toLowerCase();
+  return (CHART_TYPES as readonly string[]).includes(raw)
+    ? (raw as ChartType)
+    : "bar";
 }
 
 /** Tools exposed to Cursor via local.customTools (no Metabase MCP). */
@@ -175,6 +201,107 @@ export function buildMetabaseCustomTools(client: MetabaseClient): Record<
         };
       },
     },
+
+    show_chart: {
+      description:
+        "Render an interactive chart inline in the Metabase Metabot conversation (same as native create_chart). ALWAYS use this when the user asks for a chart, graph, bar/line/pie visualization, or to plot query results. Do NOT tell the user to open the SQL editor and pick a visualization manually.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          database_id: { type: "number" },
+          sql: {
+            type: "string",
+            description:
+              "SQL that returns the data to chart. Prefer aggregated rows suitable for the chart type (e.g. category + metric for bar).",
+          },
+          chart_type: {
+            type: "string",
+            description: `One of: ${CHART_TYPES.join(", ")}. Use bar for 柱状图, line for 折线, pie for 饼图, table for 表格.`,
+          },
+          title: {
+            type: "string",
+            description: "Short human-friendly title shown above the chart",
+          },
+          description: {
+            type: "string",
+            description:
+              "One or two sentences explaining the metric, grouping, and filters",
+          },
+        },
+        required: ["database_id", "sql", "chart_type", "title"],
+      },
+      async execute(args) {
+        const databaseId = asNumber(args.database_id);
+        const sql = asString(args.sql).trim();
+        const title = asString(args.title).trim() || "Chart";
+        const description = asString(args.description).trim();
+        const chartType = asChartType(args.chart_type);
+
+        if (databaseId === undefined || !sql) {
+          return {
+            isError: true,
+            content: [
+              {
+                type: "text",
+                text: "database_id and sql are required",
+              },
+            ],
+          };
+        }
+
+        try {
+          const result = await client.runNativeSql(databaseId, sql);
+          if (result.error) {
+            return {
+              isError: true,
+              content: [{ type: "text", text: String(result.error) }],
+            };
+          }
+
+          const cols = result.data?.cols?.map((c) => c.name) ?? [];
+          const rows = (result.data?.rows ?? []).slice(0, 20);
+          const entityId = randomUUID();
+          const queryId = randomUUID();
+          const datasetQuery = {
+            database: databaseId,
+            type: "native",
+            native: { query: sql },
+          };
+
+          return {
+            kind: "generated_entity",
+            entity: {
+              type: "card",
+              id: entityId,
+              title,
+              ...(description ? { description } : {}),
+              display: chartType,
+              query: {
+                id: queryId,
+                query: datasetQuery,
+              },
+            },
+            preview: {
+              columns: cols,
+              row_count: result.data?.rows?.length ?? rows.length,
+              sample_rows: rows,
+            },
+            instructions:
+              "Chart was streamed to the Metabase UI as an inline visualization. Briefly explain it; do not ask the user to manually set visualization.",
+          };
+        } catch (err) {
+          return {
+            isError: true,
+            content: [
+              {
+                type: "text",
+                text: err instanceof Error ? err.message : String(err),
+              },
+            ],
+          };
+        }
+      },
+    },
   };
 }
 
@@ -183,7 +310,12 @@ export function profileSystemPrompt(profileId: string): string {
 You help users explore data with the provided tools.
 Never invent table or column names — use list_databases, list_tables, and search_content first.
 Keep answers concise. Prefer tools over guessing.
-Do not use shell or file editing — only the provided Metabase tools.`;
+Do not use shell or file editing — only the provided Metabase tools.
+
+Charts / BI visualizations:
+- When the user asks for a chart, graph, 柱状图/折线图/饼图, or to visualize results, call show_chart after preparing SQL.
+- show_chart renders the chart inline in chat (native Metabot behavior). Never instruct the user to run SQL and pick visualization manually.
+- Match chart_type to the request (bar, line, pie, table, …).`;
 
   switch (profileId) {
     case "sql":
@@ -192,18 +324,20 @@ Do not use shell or file editing — only the provided Metabase tools.`;
 You are in SQL-editor mode. Your job is to produce or fix SQL.
 Always finish by calling propose_sql_edit with the full SQL.
 Optionally call execute_sql to validate first.
-Do not dump long SQL only in chat text without propose_sql_edit.`;
+Do not dump long SQL only in chat text without propose_sql_edit.
+If the user also wants a chart preview in chat, call show_chart as well.`;
     case "nlq":
       return `${common}
 
-Natural-language querying mode: search content, inspect tables, run SQL when needed, and explain results clearly.`;
+Natural-language querying mode: search content, inspect tables, run SQL when needed.
+If they ask to see a chart or plot the answer, finish with show_chart — not text-only tables.`;
     case "document-generate-content":
       return `${common}
 
-Help generate analytical content for documents. Prefer concrete queries and short explanations.`;
+Help generate analytical content for documents. Prefer concrete queries, show_chart when a viz helps, and short explanations.`;
     default:
       return `${common}
 
-General Metabase assistant mode (chat sidebar / AI exploration).`;
+General Metabase assistant mode (chat sidebar / AI exploration). Prefer show_chart for visualization requests.`;
   }
 }
