@@ -1,7 +1,15 @@
 import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 
-/** Load local `.env` into process.env when keys are not already set (no dotenv dep). */
+/** Keys that must follow the project `.env` (shell leftovers often stale after key rotation). */
+const ENV_FILE_WINS = new Set([
+  "CURSOR_API_KEY",
+  "AGENT_API_KEY",
+  "CURSOR_MODEL",
+  "AGENT_MODEL",
+]);
+
+/** Load local `.env` into process.env (no dotenv dep). API keys in `.env` override the shell. */
 function loadDotEnv(filePath = resolve(process.cwd(), ".env")): void {
   if (!existsSync(filePath)) return;
   for (const raw of readFileSync(filePath, "utf8").split(/\r?\n/)) {
@@ -17,7 +25,7 @@ function loadDotEnv(filePath = resolve(process.cwd(), ".env")): void {
     ) {
       value = value.slice(1, -1);
     }
-    if (process.env[key] === undefined) {
+    if (ENV_FILE_WINS.has(key) || process.env[key] === undefined) {
       process.env[key] = value;
     }
   }
