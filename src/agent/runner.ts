@@ -94,37 +94,127 @@ async function runMockAgent(req: AgentRequest, sse: SseWriter): Promise<void> {
   sse.done();
 }
 
+/** Cursor wraps customTools as MCP: result is often {status,value} or {content,structuredContent}. */
+function unwrapToolResult(output: unknown): unknown {
+  if (!output || typeof output !== "object") return output;
+  const o = output as Record<string, unknown>;
+
+  if (o.status === "success" && "value" in o) {
+    return unwrapToolResult(o.value);
+  }
+  if (o.structuredContent && typeof o.structuredContent === "object") {
+    return o.structuredContent;
+  }
+  if (Array.isArray(o.content)) {
+    for (const item of o.content) {
+      if (!item || typeof item !== "object") continue;
+      const row = item as Record<string, unknown>;
+      const text =
+        typeof row.text === "string"
+          ? row.text
+          : row.text &&
+              typeof row.text === "object" &&
+              typeof (row.text as { text?: unknown }).text === "string"
+            ? (row.text as { text: string }).text
+            : typeof row.type === "string" &&
+                row.type === "text" &&
+                typeof row.text === "string"
+              ? row.text
+              : null;
+      if (text) {
+        try {
+          return JSON.parse(text);
+        } catch {
+          /* keep scanning */
+        }
+      }
+    }
+  }
+  if (typeof o.kind === "string") return o;
+  return output;
+}
+
+function resolveStreamToolName(name: string, args: unknown): string {
+  if (name && name !== "mcp" && name !== "CallMcpTool") return name;
+  if (args && typeof args === "object") {
+    const a = args as Record<string, unknown>;
+    if (typeof a.toolName === "string" && a.toolName) return a.toolName;
+    if (typeof a.name === "string" && a.name) return a.name;
+    const nested = a.args;
+    if (nested && typeof nested === "object") {
+      const n = nested as Record<string, unknown>;
+      if (typeof n.toolName === "string" && n.toolName) return n.toolName;
+    }
+  }
+  return name;
+}
+
 function applySideEffects(
   toolName: string,
   output: unknown,
   sse: SseWriter,
+  emittedUiParts: Set<string>,
   toolCallId?: string,
 ): void {
-  if (!output || typeof output !== "object") return;
-  const obj = output as Record<string, unknown>;
-  if (toolName === "propose_sql_edit" || obj.kind === "code_edit") {
-    sse.data("code_edit", {
-      buffer_id: typeof obj.buffer_id === "string" ? obj.buffer_id : "qb",
-      mode: typeof obj.mode === "string" ? obj.mode : "rewrite",
-      value: typeof obj.value === "string" ? obj.value : "",
-    });
+  const unwrapped = unwrapToolResult(output);
+  if (!unwrapped || typeof unwrapped !== "object") return;
+  const obj = unwrapped as Record<string, unknown>;
+  const name = toolName.includes("show_chart")
+    ? "show_chart"
+    : toolName.includes("propose_sql_edit")
+      ? "propose_sql_edit"
+      : toolName.includes("navigate_to")
+        ? "navigate_to"
+        : toolName;
+
+  if (name === "propose_sql_edit" || obj.kind === "code_edit") {
+    const value = typeof obj.value === "string" ? obj.value : "";
+    const bufferId = typeof obj.buffer_id === "string" ? obj.buffer_id : "qb";
+    const dedupe = `code_edit:${bufferId}:${value}`;
+    if (!emittedUiParts.has(dedupe)) {
+      emittedUiParts.add(dedupe);
+      sse.data("code_edit", {
+        buffer_id: bufferId,
+        mode: typeof obj.mode === "string" ? obj.mode : "rewrite",
+        value,
+      });
+    }
   }
-  if (toolName === "navigate_to" || obj.kind === "navigate_to") {
+  if (name === "navigate_to" || obj.kind === "navigate_to") {
     if (typeof obj.path === "string" && obj.path) {
-      sse.data("navigate_to", obj.path);
+      const dedupe = `navigate_to:${obj.path}`;
+      if (!emittedUiParts.has(dedupe)) {
+        emittedUiParts.add(dedupe);
+        sse.data("navigate_to", obj.path);
+      }
     }
   }
   // Native Metabot streams create_chart as data-generated_entity; FE renders MetabotInlineChart.
-  if (toolName === "show_chart" || obj.kind === "generated_entity") {
+  if (name === "show_chart" || obj.kind === "generated_entity") {
     const entity = obj.entity;
     if (
       entity &&
       typeof entity === "object" &&
       (entity as { type?: string }).type === "card"
     ) {
-      sse.data("generated_entity", {
+      const entityId = String((entity as { id?: string }).id ?? "");
+      const dedupe = `generated_entity:${entityId || toolCallId || JSON.stringify(entity).slice(0, 120)}`;
+      if (emittedUiParts.has(dedupe)) return;
+      emittedUiParts.add(dedupe);
+      const payload = {
         ...(entity as Record<string, unknown>),
         ...(toolCallId ? { tool_call_id: toolCallId } : {}),
+      };
+      console.log("[agent] emit data-generated_entity", {
+        id: (entity as { id?: string }).id,
+        display: (entity as { display?: string }).display,
+        title: (entity as { title?: string }).title,
+      });
+      sse.data("generated_entity", payload);
+    } else {
+      console.warn("[agent] show_chart result missing card entity", {
+        toolName,
+        keys: Object.keys(obj),
       });
     }
   }
@@ -133,7 +223,12 @@ function applySideEffects(
 async function runCursorAgent(req: AgentRequest, sse: SseWriter): Promise<void> {
   mkdirSync(config.workspaceDir, { recursive: true });
   const client = new MetabaseClient(config.metabaseUrl, req.auth);
-  const customTools = buildMetabaseCustomTools(client);
+  // Emit UI side-effects inside execute(): Cursor wraps customTools as MCP and
+  // stream `event.result` is nested, so waiting only on stream events misses charts.
+  const emittedUiParts = new Set<string>();
+  const customTools = buildMetabaseCustomTools(client, (name, output, toolCallId) => {
+    applySideEffects(name, output, sse, emittedUiParts, toolCallId);
+  });
 
   sse.startMessage({
     messageId: req.assistantMessageId,
@@ -216,16 +311,23 @@ async function runCursorAgent(req: AgentRequest, sse: SseWriter): Promise<void> 
       }
       case "tool_call": {
         const id = event.call_id || randomUUID();
+        const toolName = resolveStreamToolName(event.name, event.args);
         if (!seenToolStarts.has(id)) {
           seenToolStarts.add(id);
-          sse.toolStart(id, event.name);
+          sse.toolStart(id, toolName);
           if (event.args !== undefined) {
-            sse.toolInput(id, event.name, event.args);
+            sse.toolInput(id, toolName, event.args);
           }
         }
         if (event.status === "completed") {
+          console.log("[agent] tool_call completed", {
+            name: event.name,
+            resolved: toolName,
+            call_id: id,
+          });
           sse.toolOutput(id, event.result ?? {});
-          applySideEffects(event.name, event.result, sse, id);
+          // Backup path if execute-hook missed (deduped by emittedUiParts).
+          applySideEffects(toolName, event.result, sse, emittedUiParts, id);
         } else if (event.status === "error") {
           sse.toolError(
             id,

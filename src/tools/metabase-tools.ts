@@ -1,11 +1,22 @@
 import { randomUUID } from "node:crypto";
 import type { MetabaseClient } from "../metabase-client.js";
 
+type ToolContext = { toolCallId?: string; sessionId?: string };
+
 type CustomTool = {
   description: string;
   inputSchema: Record<string, unknown>;
-  execute: (args: Record<string, unknown>) => Promise<unknown>;
+  execute: (
+    args: Record<string, unknown>,
+    context?: ToolContext,
+  ) => Promise<unknown>;
 };
+
+export type ToolSideEffectHook = (
+  toolName: string,
+  output: unknown,
+  toolCallId?: string,
+) => void;
 
 const CHART_TYPES = [
   "bar",
@@ -41,10 +52,23 @@ function asChartType(v: unknown): ChartType {
 }
 
 /** Tools exposed to Cursor via local.customTools (no Metabase MCP). */
-export function buildMetabaseCustomTools(client: MetabaseClient): Record<
-  string,
-  CustomTool
-> {
+export function buildMetabaseCustomTools(
+  client: MetabaseClient,
+  onSideEffect?: ToolSideEffectHook,
+): Record<string, CustomTool> {
+  const emit = (
+    toolName: string,
+    output: unknown,
+    context?: ToolContext,
+  ): unknown => {
+    try {
+      onSideEffect?.(toolName, output, context?.toolCallId);
+    } catch (err) {
+      console.error("[tools] onSideEffect failed", toolName, err);
+    }
+    return output;
+  };
+
   return {
     list_databases: {
       description: "List Metabase databases the current user can see.",
@@ -173,14 +197,18 @@ export function buildMetabaseCustomTools(client: MetabaseClient): Record<
         },
         required: ["sql"],
       },
-      async execute(args) {
-        return {
-          kind: "code_edit",
-          buffer_id: asString(args.buffer_id, "qb") || "qb",
-          mode: "rewrite",
-          value: asString(args.sql),
-          explanation: asString(args.explanation),
-        };
+      async execute(args, context) {
+        return emit(
+          "propose_sql_edit",
+          {
+            kind: "code_edit",
+            buffer_id: asString(args.buffer_id, "qb") || "qb",
+            mode: "rewrite",
+            value: asString(args.sql),
+            explanation: asString(args.explanation),
+          },
+          context,
+        );
       },
     },
 
@@ -194,17 +222,21 @@ export function buildMetabaseCustomTools(client: MetabaseClient): Record<
         },
         required: ["path"],
       },
-      async execute(args) {
-        return {
-          kind: "navigate_to",
-          path: asString(args.path),
-        };
+      async execute(args, context) {
+        return emit(
+          "navigate_to",
+          {
+            kind: "navigate_to",
+            path: asString(args.path),
+          },
+          context,
+        );
       },
     },
 
     show_chart: {
       description:
-        "Render an interactive chart inline in the Metabase Metabot conversation (same as native create_chart). ALWAYS use this when the user asks for a chart, graph, bar/line/pie visualization, or to plot query results. Do NOT tell the user to open the SQL editor and pick a visualization manually.",
+        "Render an interactive chart inline in the Metabase Metabot conversation (same as native create_chart). ALWAYS use this when the user asks for a chart, graph, bar/line/pie visualization, or to plot query results. Do NOT tell the user to open the SQL editor and pick a visualization manually. Do NOT claim a chart was shown unless you successfully called this tool.",
       inputSchema: {
         type: "object",
         properties: {
@@ -230,7 +262,7 @@ export function buildMetabaseCustomTools(client: MetabaseClient): Record<
         },
         required: ["database_id", "sql", "chart_type", "title"],
       },
-      async execute(args) {
+      async execute(args, context) {
         const databaseId = asNumber(args.database_id);
         const sql = asString(args.sql).trim();
         const title = asString(args.title).trim() || "Chart";
@@ -265,30 +297,34 @@ export function buildMetabaseCustomTools(client: MetabaseClient): Record<
           const datasetQuery = {
             database: databaseId,
             type: "native",
-            native: { query: sql },
+            native: { query: sql, "template-tags": {} },
           };
 
-          return {
-            kind: "generated_entity",
-            entity: {
-              type: "card",
-              id: entityId,
-              title,
-              ...(description ? { description } : {}),
-              display: chartType,
-              query: {
-                id: queryId,
-                query: datasetQuery,
+          return emit(
+            "show_chart",
+            {
+              kind: "generated_entity",
+              entity: {
+                type: "card",
+                id: entityId,
+                title,
+                ...(description ? { description } : {}),
+                display: chartType,
+                query: {
+                  id: queryId,
+                  query: datasetQuery,
+                },
               },
+              preview: {
+                columns: cols,
+                row_count: result.data?.rows?.length ?? rows.length,
+                sample_rows: rows,
+              },
+              instructions:
+                "Chart was streamed to the Metabase UI as an inline visualization. Briefly explain it; do not ask the user to manually set visualization. Do not claim success if this tool errored.",
             },
-            preview: {
-              columns: cols,
-              row_count: result.data?.rows?.length ?? rows.length,
-              sample_rows: rows,
-            },
-            instructions:
-              "Chart was streamed to the Metabase UI as an inline visualization. Briefly explain it; do not ask the user to manually set visualization.",
-          };
+            context,
+          );
         } catch (err) {
           return {
             isError: true,
